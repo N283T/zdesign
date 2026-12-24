@@ -2,7 +2,7 @@
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25595740.svg)](https://doi.org/10.5281/zenodo.25595740)
 
-Pure-Zig 0.17.1 protein sequence design, sidechain packing, and *de novo* backbone generation suite with CPU (`NEON`/SIMD + macOS Accelerate AMX) and Apple Metal GPU acceleration (zero Xcode SDK required; runtime `dlopen` + MSL compilation with `fastMathEnabled = false`).
+Pure-Zig 0.17.1 protein sequence design, sidechain packing, and *de novo* backbone generation suite with CPU (`NEON`/SIMD + macOS Accelerate AMX) and Apple Metal GPU acceleration (zero Xcode SDK required; runtime `dlopen` + MSL compilation with `fastMathEnabled = false`). **Platform focus:** GPU acceleration and kernel tuning currently prioritize **macOS / Apple Silicon (Metal)**; the CPU backend runs cross-platform.
 
 ## Supported Models
 
