@@ -283,8 +283,76 @@ const DecLayerGpu = struct {
     }
 };
 
+const GvpGpu = struct {
+    si: usize,
+    vi: usize,
+    so: usize,
+    vo: usize,
+    h_dim: usize,
+    has_scalar_act: bool,
+    has_vector_act: bool,
+    wh: metal.Buffer,
+    ws_w: metal.Buffer,
+    ws_b: metal.Buffer,
+    wv: ?metal.Buffer,
+    wg_w: ?metal.Buffer,
+    wg_b: ?metal.Buffer,
+
+    fn upload(dev: *const metal.Device, g: GvpW) !GvpGpu {
+        return .{
+            .si = g.si,
+            .vi = g.vi,
+            .so = g.so,
+            .vo = g.vo,
+            .h_dim = g.h_dim,
+            .has_scalar_act = g.has_scalar_act,
+            .has_vector_act = g.has_vector_act,
+            .wh = try dev.uploadF32(g.wh),
+            .ws_w = try dev.uploadF32(g.ws.w),
+            .ws_b = try dev.uploadF32(g.ws.b.?),
+            .wv = if (g.wv) |w| try dev.uploadF32(w) else null,
+            .wg_w = if (g.wg) |wg| try dev.uploadF32(wg.w) else null,
+            .wg_b = if (g.wg) |wg| try dev.uploadF32(wg.b.?) else null,
+        };
+    }
+
+    fn deinit(self: *GvpGpu) void {
+        self.wh.deinit();
+        self.ws_w.deinit();
+        self.ws_b.deinit();
+        if (self.wv) |*b| b.deinit();
+        if (self.wg_w) |*b| b.deinit();
+        if (self.wg_b) |*b| b.deinit();
+    }
+};
+
+const GvpLayerGpu = struct {
+    msg: [3]GvpGpu,
+    ff: [2]GvpGpu,
+
+    fn upload(dev: *const metal.Device, gl: GvpLayerW) !GvpLayerGpu {
+        return .{
+            .msg = .{
+                try GvpGpu.upload(dev, gl.msg[0]),
+                try GvpGpu.upload(dev, gl.msg[1]),
+                try GvpGpu.upload(dev, gl.msg[2]),
+            },
+            .ff = .{
+                try GvpGpu.upload(dev, gl.ff[0]),
+                try GvpGpu.upload(dev, gl.ff[1]),
+            },
+        };
+    }
+
+    fn deinit(self: *GvpLayerGpu) void {
+        for (&self.msg) |*g| g.deinit();
+        for (&self.ff) |*g| g.deinit();
+    }
+};
+
 const GpuWeights = struct {
     allocator: Allocator,
+    gvp_layers: []GvpLayerGpu,
     enc_layers: []EncLayerGpu,
     enc_final_ln_w: metal.Buffer,
     enc_final_ln_b: metal.Buffer,
@@ -294,6 +362,8 @@ const GpuWeights = struct {
     out_proj_w: metal.Buffer,
 
     fn deinit(self: *GpuWeights) void {
+        for (self.gvp_layers) |*l| l.deinit();
+        self.allocator.free(self.gvp_layers);
         for (self.enc_layers) |*l| l.deinit();
         self.allocator.free(self.enc_layers);
         self.enc_final_ln_w.deinit();
@@ -494,12 +564,15 @@ pub const Model = struct {
 
     pub fn uploadToGpu(self: *Model, dev: *const metal.Device) !void {
         if (self.gpu != null) return;
+        const gl = try self.allocator.alloc(GvpLayerGpu, self.n_gvp);
+        for (0..self.n_gvp) |i| gl[i] = try GvpLayerGpu.upload(dev, self.gvp_layers[i]);
         const el = try self.allocator.alloc(EncLayerGpu, self.n_enc);
         for (0..self.n_enc) |i| el[i] = try EncLayerGpu.upload(dev, self.enc_layers[i]);
         const dl = try self.allocator.alloc(DecLayerGpu, self.n_dec);
         for (0..self.n_dec) |i| dl[i] = try DecLayerGpu.upload(dev, self.dec_layers[i]);
         self.gpu = .{
             .allocator = self.allocator,
+            .gvp_layers = gl,
             .enc_layers = el,
             .enc_final_ln_w = try dev.uploadF32(self.enc_ln.w),
             .enc_final_ln_b = try dev.uploadF32(self.enc_ln.b),
@@ -782,6 +855,7 @@ fn encodeGvpAndEmbeddings(
     allocator: Allocator,
     m: *const Model,
     st: *const structure.Structure,
+    gpu_dev: ?*const metal.Device,
 ) !struct { x: []f32, pad_mask: []u32, T: usize, L: usize } {
     const L = st.residues.len;
     const T = L + 2; // <pad>/BOS at 0, <pad>/EOS at L+1 (matches CoordBatchConverter)
@@ -1029,35 +1103,128 @@ fn encodeGvpAndEmbeddings(
     const ff_hv = try allocator.alloc(f32, T * 2 * GVP_V * 3);
     defer allocator.free(ff_hv);
 
-    for (m.gvp_layers) |gl| {
+    // Scratch Metal buffers for GVPConvLayers (unified memory zero-copy!)
+    const use_gvp_gpu = (gpu_dev != null and m.gpu != null);
+    var b_msg_s_in: ?metal.Buffer = null;
+    var b_msg_v_in: ?metal.Buffer = null;
+    var b_m_s0: ?metal.Buffer = null;
+    var b_m_v0: ?metal.Buffer = null;
+    var b_m_s1: ?metal.Buffer = null;
+    var b_m_v1: ?metal.Buffer = null;
+    var b_vt: ?metal.Buffer = null;
+    var b_vh: ?metal.Buffer = null;
+    var b_scat: ?metal.Buffer = null;
+    var b_vraw: ?metal.Buffer = null;
+    var b_gate: ?metal.Buffer = null;
+    var b_ff_ns: ?metal.Buffer = null;
+    var b_ff_nv: ?metal.Buffer = null;
+    var b_ff_hs: ?metal.Buffer = null;
+    var b_ff_hv: ?metal.Buffer = null;
+    var b_ff_os: ?metal.Buffer = null;
+    var b_ff_ov: ?metal.Buffer = null;
+    if (use_gvp_gpu) {
+        const d = gpu_dev.?;
+        const max_n = @max(active_cnt, T);
+        var max_vi: usize = 1;
+        var max_hd: usize = 1;
+        var max_scat: usize = 1;
+        var max_vo: usize = 1;
+        for (m.gvp_layers) |gl| {
+            for (gl.msg) |g| {
+                max_vi = @max(max_vi, g.vi);
+                max_hd = @max(max_hd, g.h_dim);
+                max_scat = @max(max_scat, g.si + g.h_dim);
+                max_vo = @max(max_vo, g.vo);
+            }
+            for (gl.ff) |g| {
+                max_vi = @max(max_vi, g.vi);
+                max_hd = @max(max_hd, g.h_dim);
+                max_scat = @max(max_scat, g.si + g.h_dim);
+                max_vo = @max(max_vo, g.vo);
+            }
+        }
+        b_msg_s_in = try d.allocBuffer(active_cnt * (2 * GVP_S + GVP_ES) * 4);
+        b_msg_v_in = try d.allocBuffer(active_cnt * (2 * GVP_V + GVP_EV) * 3 * 4);
+        b_m_s0 = try d.allocBuffer(active_cnt * GVP_S * 4);
+        b_m_v0 = try d.allocBuffer(active_cnt * GVP_V * 3 * 4);
+        b_m_s1 = try d.allocBuffer(active_cnt * GVP_S * 4);
+        b_m_v1 = try d.allocBuffer(active_cnt * GVP_V * 3 * 4);
+        b_vt = try d.allocBuffer(max_n * 3 * max_vi * 4);
+        b_vh = try d.allocBuffer(max_n * 3 * max_hd * 4);
+        b_scat = try d.allocBuffer(max_n * max_scat * 4);
+        b_vraw = try d.allocBuffer(max_n * 3 * max_vo * 4);
+        b_gate = try d.allocBuffer(max_n * max_vo * 4);
+        b_ff_ns = try d.allocBuffer(T * GVP_S * 4);
+        b_ff_nv = try d.allocBuffer(T * GVP_V * 3 * 4);
+        b_ff_hs = try d.allocBuffer(T * 4 * GVP_S * 4);
+        b_ff_hv = try d.allocBuffer(T * 2 * GVP_V * 3 * 4);
+        b_ff_os = try d.allocBuffer(T * GVP_S * 4);
+        b_ff_ov = try d.allocBuffer(T * GVP_V * 3 * 4);
+    }
+    defer {
+        if (b_msg_s_in) |*b| b.deinit();
+        if (b_msg_v_in) |*b| b.deinit();
+        if (b_m_s0) |*b| b.deinit();
+        if (b_m_v0) |*b| b.deinit();
+        if (b_m_s1) |*b| b.deinit();
+        if (b_m_v1) |*b| b.deinit();
+        if (b_vt) |*b| b.deinit();
+        if (b_vh) |*b| b.deinit();
+        if (b_scat) |*b| b.deinit();
+        if (b_vraw) |*b| b.deinit();
+        if (b_gate) |*b| b.deinit();
+        if (b_ff_ns) |*b| b.deinit();
+        if (b_ff_nv) |*b| b.deinit();
+        if (b_ff_hs) |*b| b.deinit();
+        if (b_ff_hv) |*b| b.deinit();
+        if (b_ff_os) |*b| b.deinit();
+        if (b_ff_ov) |*b| b.deinit();
+    }
+
+    for (m.gvp_layers, 0..) |gl, li| {
+        const s_buf = if (use_gvp_gpu) b_msg_s_in.?.slice(f32)[0 .. active_cnt * (2 * GVP_S + GVP_ES)] else msg_s_in;
+        const v_buf = if (use_gvp_gpu) b_msg_v_in.?.slice(f32)[0 .. active_cnt * (2 * GVP_V + GVP_EV) * 3] else msg_v_in;
         // PyG MessagePassing flow="source_to_target": message = cat(x_j=src, edge_attr, x_i=dst)
         for (0..active_cnt) |e| {
             const s = a_src[e];
             const d = a_dst[e];
-            const ds = msg_s_in[e * (2 * GVP_S + GVP_ES) ..][0 .. 2 * GVP_S + GVP_ES];
+            const ds = s_buf[e * (2 * GVP_S + GVP_ES) ..][0 .. 2 * GVP_S + GVP_ES];
             @memcpy(ds[0..GVP_S], node_s[s * GVP_S ..][0..GVP_S]);
             @memcpy(ds[GVP_S .. GVP_S + GVP_ES], a_es[e * GVP_ES ..][0..GVP_ES]);
             @memcpy(ds[GVP_S + GVP_ES ..], node_s[d * GVP_S ..][0..GVP_S]);
 
-            const dv = msg_v_in[e * (2 * GVP_V + GVP_EV) * 3 ..][0 .. (2 * GVP_V + GVP_EV) * 3];
+            const dv = v_buf[e * (2 * GVP_V + GVP_EV) * 3 ..][0 .. (2 * GVP_V + GVP_EV) * 3];
             @memcpy(dv[0 .. GVP_V * 3], node_v[s * GVP_V * 3 ..][0 .. GVP_V * 3]);
             @memcpy(dv[GVP_V * 3 .. (GVP_V + GVP_EV) * 3], a_ev[e * GVP_EV * 3 ..][0 .. GVP_EV * 3]);
             @memcpy(dv[(GVP_V + GVP_EV) * 3 ..], node_v[d * GVP_V * 3 ..][0 .. GVP_V * 3]);
         }
 
-        try gvpForward(allocator, gl.msg[0], msg_s_in, msg_v_in, m_s0, m_v0, active_cnt);
-        try gvpForward(allocator, gl.msg[1], m_s0, m_v0, m_s1, m_v1, active_cnt);
-        try gvpForward(allocator, gl.msg[2], m_s1, m_v1, m_s0, m_v0, active_cnt);
+        const msg_s_res = if (use_gvp_gpu) blk: {
+            const dev = gpu_dev.?;
+            const glg = &m.gpu.?.gvp_layers[li];
+            const enc = try dev.beginCompute();
+            encGvp(enc, dev, glg.msg[0], b_msg_s_in.?, b_msg_v_in.?, b_m_s0.?, b_m_v0.?, b_vt.?, b_vh.?, b_scat.?, b_vraw.?, b_gate.?, active_cnt);
+            encGvp(enc, dev, glg.msg[1], b_m_s0.?, b_m_v0.?, b_m_s1.?, b_m_v1.?, b_vt.?, b_vh.?, b_scat.?, b_vraw.?, b_gate.?, active_cnt);
+            encGvp(enc, dev, glg.msg[2], b_m_s1.?, b_m_v1.?, b_m_s0.?, b_m_v0.?, b_vt.?, b_vh.?, b_scat.?, b_vraw.?, b_gate.?, active_cnt);
+            try enc.finish();
+            break :blk b_m_s0.?.slice(f32)[0 .. active_cnt * GVP_S];
+        } else blk: {
+            try gvpForward(allocator, gl.msg[0], msg_s_in, msg_v_in, m_s0, m_v0, active_cnt);
+            try gvpForward(allocator, gl.msg[1], m_s0, m_v0, m_s1, m_v1, active_cnt);
+            try gvpForward(allocator, gl.msg[2], m_s1, m_v1, m_s0, m_v0, active_cnt);
+            break :blk m_s0;
+        };
+        const msg_v_res = if (use_gvp_gpu) b_m_v0.?.slice(f32)[0 .. active_cnt * GVP_V * 3] else m_v0;
 
         // Mean aggregate at dst
         @memset(agg_s, 0.0);
         @memset(agg_v, 0.0);
         for (0..active_cnt) |e| {
             const d = a_dst[e];
-            const ms = m_s0[e * GVP_S ..][0..GVP_S];
+            const ms = msg_s_res[e * GVP_S ..][0..GVP_S];
             const as = agg_s[d * GVP_S ..][0..GVP_S];
             for (0..GVP_S) |c| as[c] += ms[c];
-            const mv = m_v0[e * GVP_V * 3 ..][0 .. GVP_V * 3];
+            const mv = msg_v_res[e * GVP_V * 3 ..][0 .. GVP_V * 3];
             const av = agg_v[d * GVP_V * 3 ..][0 .. GVP_V * 3];
             for (0..GVP_V * 3) |c| av[c] += mv[c];
         }
@@ -1073,10 +1240,25 @@ fn encodeGvpAndEmbeddings(
         gvpLayerNorm(node_s, node_v, gl.norm0, T, GVP_S, GVP_V);
 
         // Feedforward GVP
-        try gvpForward(allocator, gl.ff[0], node_s, node_v, ff_hs, ff_hv, T);
-        try gvpForward(allocator, gl.ff[1], ff_hs, ff_hv, agg_s, agg_v, T);
-        for (0..T * GVP_S) |c| node_s[c] += agg_s[c];
-        for (0..T * GVP_V * 3) |c| node_v[c] += agg_v[c];
+        if (use_gvp_gpu) {
+            const dev = gpu_dev.?;
+            const glg = &m.gpu.?.gvp_layers[li];
+            @memcpy(b_ff_ns.?.slice(f32)[0 .. T * GVP_S], node_s);
+            @memcpy(b_ff_nv.?.slice(f32)[0 .. T * GVP_V * 3], node_v);
+            const enc = try dev.beginCompute();
+            encGvp(enc, dev, glg.ff[0], b_ff_ns.?, b_ff_nv.?, b_ff_hs.?, b_ff_hv.?, b_vt.?, b_vh.?, b_scat.?, b_vraw.?, b_gate.?, T);
+            encGvp(enc, dev, glg.ff[1], b_ff_hs.?, b_ff_hv.?, b_ff_os.?, b_ff_ov.?, b_vt.?, b_vh.?, b_scat.?, b_vraw.?, b_gate.?, T);
+            try enc.finish();
+            const os = b_ff_os.?.slice(f32)[0 .. T * GVP_S];
+            const ov = b_ff_ov.?.slice(f32)[0 .. T * GVP_V * 3];
+            for (0..T * GVP_S) |c| node_s[c] += os[c];
+            for (0..T * GVP_V * 3) |c| node_v[c] += ov[c];
+        } else {
+            try gvpForward(allocator, gl.ff[0], node_s, node_v, ff_hs, ff_hv, T);
+            try gvpForward(allocator, gl.ff[1], ff_hs, ff_hv, agg_s, agg_v, T);
+            for (0..T * GVP_S) |c| node_s[c] += agg_s[c];
+            for (0..T * GVP_V * 3) |c| node_v[c] += agg_v[c];
+        }
         gvpLayerNorm(node_s, node_v, gl.norm1, T, GVP_S, GVP_V);
     }
 
@@ -1236,15 +1418,76 @@ const LinearParams = extern struct { M: u32, N: u32, K: u32 };
 const LNParams = extern struct { rows: u32, cols: u32, eps: f32 };
 const MHAParams = extern struct { T_q: u32, T_k: u32, num_heads: u32, head_dim: u32, scale: f32, causal: u32 };
 
-fn encLin(enc: metal.Encoder, pso: metal.Pipeline, X: metal.Buffer, W: metal.Buffer, B: metal.Buffer, Y: metal.Buffer, M: usize, N: usize, K: usize) void {
-    const p: LinearParams = .{ .M = @intCast(M), .N = @intCast(N), .K = @intCast(K) };
-    enc.setPipeline(pso);
+const GemmParams = extern struct { M: u32, N: u32, K: u32, flags: u32 };
+const GVPNormPackParams = extern struct { N: u32, si: u32, hd: u32, eps: f32 };
+const GVPVOutParams = extern struct { N: u32, vo: u32, has_act: u32 };
+
+fn encGemm(enc: metal.Encoder, dev: *const metal.Device, X: metal.Buffer, W: metal.Buffer, B: ?metal.Buffer, Y: metal.Buffer, M: usize, N: usize, K: usize, accum: bool, act: u32) void {
+    var flags: u32 = act << 2;
+    if (B != null) flags |= 1;
+    if (accum) flags |= 2;
+    const p: GemmParams = .{ .M = @intCast(M), .N = @intCast(N), .K = @intCast(K), .flags = flags };
+    enc.setPipeline(dev.p_gemm_sg);
     enc.setBuffer(0, X, 0);
     enc.setBuffer(1, W, 0);
-    enc.setBuffer(2, B, 0);
+    enc.setBuffer(2, if (B) |b| b else W, 0);
     enc.setBuffer(3, Y, 0);
-    enc.setBytes(4, &p, @sizeOf(LinearParams));
-    enc.dispatch(.{ .width = N, .height = M, .depth = 1 }, .{ .width = @min(N, 16), .height = @min(M, 16), .depth = 1 });
+    enc.setBytes(4, &p, @sizeOf(GemmParams));
+    enc.dispatchGroups(.{ .width = (N + 31) / 32, .height = (M + 31) / 32, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+}
+
+fn encGvp(
+    enc: metal.Encoder,
+    dev: *const metal.Device,
+    g: GvpGpu,
+    s_in: metal.Buffer,
+    v_in: metal.Buffer,
+    s_out: metal.Buffer,
+    v_out: metal.Buffer,
+    b_vt: metal.Buffer,
+    b_vh: metal.Buffer,
+    b_scat: metal.Buffer,
+    b_vraw: metal.Buffer,
+    b_gate: metal.Buffer,
+    N: usize,
+) void {
+    const sh = [2]u32{ @intCast(N), @intCast(g.vi) };
+    enc.setPipeline(dev.p_gvp_transpose_v);
+    enc.setBuffer(0, v_in, 0);
+    enc.setBuffer(1, b_vt, 0);
+    enc.setBytes(2, &sh, 8);
+    enc.dispatch(.{ .width = g.vi, .height = N, .depth = 1 }, .{ .width = @min(g.vi, 32), .height = @min(N, 8), .depth = 1 });
+    enc.barrier();
+
+    encGemm(enc, dev, b_vt, g.wh, null, b_vh, N * 3, g.h_dim, g.vi, false, 0);
+    enc.barrier();
+
+    const pp: GVPNormPackParams = .{ .N = @intCast(N), .si = @intCast(g.si), .hd = @intCast(g.h_dim), .eps = 1e-8 };
+    enc.setPipeline(dev.p_gvp_pack_s_cat);
+    enc.setBuffer(0, s_in, 0);
+    enc.setBuffer(1, b_vh, 0);
+    enc.setBuffer(2, b_scat, 0);
+    enc.setBytes(3, &pp, @sizeOf(GVPNormPackParams));
+    enc.dispatch(.{ .width = g.si + g.h_dim, .height = N, .depth = 1 }, .{ .width = 32, .height = @min(N, 8), .depth = 1 });
+    enc.barrier();
+
+    encGemm(enc, dev, b_scat, g.ws_w, g.ws_b, s_out, N, g.so, g.si + g.h_dim, false, if (g.has_scalar_act) 1 else 0);
+    if (g.vo > 0) {
+        encGemm(enc, dev, b_vh, g.wv.?, null, b_vraw, N * 3, g.vo, g.h_dim, false, 0);
+        enc.barrier();
+        if (g.has_vector_act and g.wg_w != null) {
+            encGemm(enc, dev, s_out, g.wg_w.?, g.wg_b, b_gate, N, g.vo, g.so, false, 0);
+            enc.barrier();
+        }
+        const vp: GVPVOutParams = .{ .N = @intCast(N), .vo = @intCast(g.vo), .has_act = if (g.has_vector_act) 1 else 0 };
+        enc.setPipeline(dev.p_gvp_gate_vout);
+        enc.setBuffer(0, b_vraw, 0);
+        enc.setBuffer(1, b_gate, 0);
+        enc.setBuffer(2, v_out, 0);
+        enc.setBytes(3, &vp, @sizeOf(GVPVOutParams));
+        enc.dispatch(.{ .width = g.vo, .height = N, .depth = 1 }, .{ .width = @min(g.vo, 32), .height = @min(N, 8), .depth = 1 });
+    }
+    enc.barrier();
 }
 
 fn encLN(enc: metal.Encoder, dev: *const metal.Device, X: metal.Buffer, G: metal.Buffer, B: metal.Buffer, Y: metal.Buffer, rows: usize, cols: usize) void {
@@ -1315,13 +1558,13 @@ fn runTransformerGpu(
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(HEAD_DIM)));
     const enc = try dev.beginCompute();
 
-    // 8 Transformer encoder layers in a single command buffer
+    // 8 Transformer encoder layers in a single command buffer (simdgroup_float8x8 GEMM)
     for (gw.enc_layers) |l| {
         encLN(enc, dev, b_enc, l.sa_ln_w, l.sa_ln_b, b_norm, T, D_MODEL);
         enc.barrier();
-        encLin(enc, dev.p_linear, b_norm, l.sa.qw, l.sa.qb, b_Q, T, D_MODEL, D_MODEL);
-        encLin(enc, dev.p_linear, b_norm, l.sa.kw, l.sa.kb, b_K, T, D_MODEL, D_MODEL);
-        encLin(enc, dev.p_linear, b_norm, l.sa.vw, l.sa.vb, b_V, T, D_MODEL, D_MODEL);
+        encGemm(enc, dev, b_norm, l.sa.qw, l.sa.qb, b_Q, T, D_MODEL, D_MODEL, false, 0);
+        encGemm(enc, dev, b_norm, l.sa.kw, l.sa.kb, b_K, T, D_MODEL, D_MODEL, false, 0);
+        encGemm(enc, dev, b_norm, l.sa.vw, l.sa.vb, b_V, T, D_MODEL, D_MODEL, false, 0);
         enc.barrier();
         const mp_enc: MHAParams = .{ .T_q = @intCast(T), .T_k = @intCast(T), .num_heads = N_HEADS, .head_dim = HEAD_DIM, .scale = scale, .causal = 0 };
         enc.setPipeline(dev.p_mha_self);
@@ -1333,14 +1576,14 @@ fn runTransformerGpu(
         enc.setBytes(5, &mp_enc, @sizeOf(MHAParams));
         enc.dispatch(.{ .width = N_HEADS, .height = T, .depth = 1 }, .{ .width = N_HEADS, .height = @min(T, 32), .depth = 1 });
         enc.barrier();
-        encLin(enc, dev.p_linear_res_add, b_O, l.sa.ow, l.sa.ob, b_enc, T, D_MODEL, D_MODEL);
+        encGemm(enc, dev, b_O, l.sa.ow, l.sa.ob, b_enc, T, D_MODEL, D_MODEL, true, 0);
         enc.barrier();
 
         encLN(enc, dev, b_enc, l.fin_ln_w, l.fin_ln_b, b_norm, T, D_MODEL);
         enc.barrier();
-        encLin(enc, dev.p_linear_relu, b_norm, l.fc1_w, l.fc1_b, b_ff, T, FFN_DIM, D_MODEL);
+        encGemm(enc, dev, b_norm, l.fc1_w, l.fc1_b, b_ff, T, FFN_DIM, D_MODEL, false, 1);
         enc.barrier();
-        encLin(enc, dev.p_linear_res_add, b_ff, l.fc2_w, l.fc2_b, b_enc, T, D_MODEL, FFN_DIM);
+        encGemm(enc, dev, b_ff, l.fc2_w, l.fc2_b, b_enc, T, D_MODEL, FFN_DIM, true, 0);
         enc.barrier();
     }
     encLN(enc, dev, b_enc, gw.enc_final_ln_w, gw.enc_final_ln_b, b_enc, T, D_MODEL);
@@ -1350,9 +1593,9 @@ fn runTransformerGpu(
     for (gw.dec_layers) |l| {
         encLN(enc, dev, b_dec, l.sa_ln_w, l.sa_ln_b, b_norm, T_dec, D_MODEL);
         enc.barrier();
-        encLin(enc, dev.p_linear, b_norm, l.sa.qw, l.sa.qb, b_Q, T_dec, D_MODEL, D_MODEL);
-        encLin(enc, dev.p_linear, b_norm, l.sa.kw, l.sa.kb, b_K, T_dec, D_MODEL, D_MODEL);
-        encLin(enc, dev.p_linear, b_norm, l.sa.vw, l.sa.vb, b_V, T_dec, D_MODEL, D_MODEL);
+        encGemm(enc, dev, b_norm, l.sa.qw, l.sa.qb, b_Q, T_dec, D_MODEL, D_MODEL, false, 0);
+        encGemm(enc, dev, b_norm, l.sa.kw, l.sa.kb, b_K, T_dec, D_MODEL, D_MODEL, false, 0);
+        encGemm(enc, dev, b_norm, l.sa.vw, l.sa.vb, b_V, T_dec, D_MODEL, D_MODEL, false, 0);
         enc.barrier();
         const mp_self: MHAParams = .{ .T_q = @intCast(T_dec), .T_k = @intCast(T_dec), .num_heads = N_HEADS, .head_dim = HEAD_DIM, .scale = scale, .causal = 1 };
         enc.setPipeline(dev.p_mha_self);
@@ -1364,14 +1607,14 @@ fn runTransformerGpu(
         enc.setBytes(5, &mp_self, @sizeOf(MHAParams));
         enc.dispatch(.{ .width = N_HEADS, .height = T_dec, .depth = 1 }, .{ .width = N_HEADS, .height = @min(T_dec, 32), .depth = 1 });
         enc.barrier();
-        encLin(enc, dev.p_linear_res_add, b_O, l.sa.ow, l.sa.ob, b_dec, T_dec, D_MODEL, D_MODEL);
+        encGemm(enc, dev, b_O, l.sa.ow, l.sa.ob, b_dec, T_dec, D_MODEL, D_MODEL, true, 0);
         enc.barrier();
 
         encLN(enc, dev, b_dec, l.ea_ln_w, l.ea_ln_b, b_norm, T_dec, D_MODEL);
         enc.barrier();
-        encLin(enc, dev.p_linear, b_norm, l.ea.qw, l.ea.qb, b_Q, T_dec, D_MODEL, D_MODEL);
-        encLin(enc, dev.p_linear, b_enc, l.ea.kw, l.ea.kb, b_K, T, D_MODEL, D_MODEL);
-        encLin(enc, dev.p_linear, b_enc, l.ea.vw, l.ea.vb, b_V, T, D_MODEL, D_MODEL);
+        encGemm(enc, dev, b_norm, l.ea.qw, l.ea.qb, b_Q, T_dec, D_MODEL, D_MODEL, false, 0);
+        encGemm(enc, dev, b_enc, l.ea.kw, l.ea.kb, b_K, T, D_MODEL, D_MODEL, false, 0);
+        encGemm(enc, dev, b_enc, l.ea.vw, l.ea.vb, b_V, T, D_MODEL, D_MODEL, false, 0);
         enc.barrier();
         const mp_cross: MHAParams = .{ .T_q = @intCast(T_dec), .T_k = @intCast(T), .num_heads = N_HEADS, .head_dim = HEAD_DIM, .scale = scale, .causal = 0 };
         enc.setPipeline(dev.p_mha_cross);
@@ -1383,26 +1626,20 @@ fn runTransformerGpu(
         enc.setBytes(5, &mp_cross, @sizeOf(MHAParams));
         enc.dispatch(.{ .width = N_HEADS, .height = T_dec, .depth = 1 }, .{ .width = N_HEADS, .height = @min(T_dec, 32), .depth = 1 });
         enc.barrier();
-        encLin(enc, dev.p_linear_res_add, b_O, l.ea.ow, l.ea.ob, b_dec, T_dec, D_MODEL, D_MODEL);
+        encGemm(enc, dev, b_O, l.ea.ow, l.ea.ob, b_dec, T_dec, D_MODEL, D_MODEL, true, 0);
         enc.barrier();
 
         encLN(enc, dev, b_dec, l.fin_ln_w, l.fin_ln_b, b_norm, T_dec, D_MODEL);
         enc.barrier();
-        encLin(enc, dev.p_linear_relu, b_norm, l.fc1_w, l.fc1_b, b_ff, T_dec, FFN_DIM, D_MODEL);
+        encGemm(enc, dev, b_norm, l.fc1_w, l.fc1_b, b_ff, T_dec, FFN_DIM, D_MODEL, false, 1);
         enc.barrier();
-        encLin(enc, dev.p_linear_res_add, b_ff, l.fc2_w, l.fc2_b, b_dec, T_dec, D_MODEL, FFN_DIM);
+        encGemm(enc, dev, b_ff, l.fc2_w, l.fc2_b, b_dec, T_dec, D_MODEL, FFN_DIM, true, 0);
         enc.barrier();
     }
     encLN(enc, dev, b_dec, gw.dec_final_ln_w, gw.dec_final_ln_b, b_dec, T_dec, D_MODEL);
     enc.barrier();
 
-    const p_out: LinearParams = .{ .M = @intCast(T_dec), .N = VOCAB, .K = D_MODEL };
-    enc.setPipeline(dev.p_linear_nobias);
-    enc.setBuffer(0, b_dec, 0);
-    enc.setBuffer(1, gw.out_proj_w, 0);
-    enc.setBuffer(2, b_logits, 0);
-    enc.setBytes(3, &p_out, @sizeOf(LinearParams));
-    enc.dispatch(.{ .width = VOCAB, .height = T_dec, .depth = 1 }, .{ .width = @min(VOCAB, 16), .height = @min(T_dec, 16), .depth = 1 });
+    encGemm(enc, dev, b_dec, gw.out_proj_w, null, b_logits, T_dec, VOCAB, D_MODEL, false, 0);
     try enc.finish();
 
     @memcpy(logits_out, b_logits.slice(f32)[0 .. T_dec * VOCAB]);
@@ -1443,7 +1680,7 @@ pub fn score(
     st: *const structure.Structure,
     gpu_dev: ?*const metal.Device,
 ) !ScoreResult {
-    const emb = try encodeGvpAndEmbeddings(allocator, m, st);
+    const emb = try encodeGvpAndEmbeddings(allocator, m, st, gpu_dev);
     defer allocator.free(emb.x);
     defer allocator.free(emb.pad_mask);
 
@@ -1502,7 +1739,7 @@ pub fn design(
     seed: u64,
     gpu_dev: ?*const metal.Device,
 ) ![]DesignResult {
-    const emb = try encodeGvpAndEmbeddings(allocator, m, st);
+    const emb = try encodeGvpAndEmbeddings(allocator, m, st, gpu_dev);
     defer allocator.free(emb.x);
     defer allocator.free(emb.pad_mask);
 
@@ -1539,7 +1776,6 @@ pub fn design(
         }
         compute.layerNorm(enc_base, m.enc_ln.w, m.enc_ln.b, enc_base, T, D_MODEL, LN_EPS);
     }
-    _ = gpu_dev;
 
     const results = try allocator.alloc(DesignResult, num_seqs);
     errdefer allocator.free(results);

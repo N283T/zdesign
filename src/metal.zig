@@ -200,6 +200,18 @@ pub const Encoder = struct {
         send(fn (Id, Sel) callconv(.c) void)(self.cmd, sel("commit"));
         send(fn (Id, Sel) callconv(.c) void)(self.cmd, sel("waitUntilCompleted"));
         const status = send(fn (Id, Sel) callconv(.c) usize)(self.cmd, sel("status"));
+        if (status != 4) {
+            const err_obj = send(fn (Id, Sel) callconv(.c) ?Id)(self.cmd, sel("error"));
+            if (err_obj) |eo| {
+                const desc = send(fn (Id, Sel) callconv(.c) ?Id)(eo, sel("localizedDescription"));
+                if (desc) |d| {
+                    const cstr = send(fn (Id, Sel) callconv(.c) ?[*:0]const u8)(d, sel("UTF8String"));
+                    if (cstr) |s| std.debug.print("Metal error (status={d}): {s}\n", .{ status, s });
+                }
+            } else {
+                std.debug.print("Metal command failed with status={d}\n", .{status});
+            }
+        }
         release(self.enc);
         release(self.cmd);
         self.pool.pop();
@@ -237,6 +249,16 @@ pub const Device = struct {
     p_add_inplace: Pipeline,
     p_linear_nobias: Pipeline,
     p_silu_gate_dummy: Pipeline,
+    p_gemm_sg: Pipeline,
+    p_swiglu: Pipeline,
+    p_adaln: Pipeline,
+    p_mul_sigmoid_add: Pipeline,
+    p_mul_sigmoid: Pipeline,
+    p_pair_bias_mha: Pipeline,
+    p_extract_qk: Pipeline,
+    p_gvp_pack_s_cat: Pipeline,
+    p_gvp_gate_vout: Pipeline,
+    p_gvp_transpose_v: Pipeline,
 
     pub fn isAvailable() bool {
         if (comptime !enabled) return false;
@@ -295,6 +317,16 @@ pub const Device = struct {
             .p_add_inplace = try buildPipeline(dev, library, "add_inplace_f32"),
             .p_linear_nobias = try buildPipeline(dev, library, "linear_nobias_f32"),
             .p_silu_gate_dummy = try buildPipeline(dev, library, "gvp_ln_vector_f32"),
+            .p_gemm_sg = try buildPipeline(dev, library, "gemm_nt_sg_f32"),
+            .p_swiglu = try buildPipeline(dev, library, "swiglu_f32"),
+            .p_adaln = try buildPipeline(dev, library, "adaln_f32"),
+            .p_mul_sigmoid_add = try buildPipeline(dev, library, "mul_sigmoid_add_f32"),
+            .p_mul_sigmoid = try buildPipeline(dev, library, "mul_sigmoid_f32"),
+            .p_pair_bias_mha = try buildPipeline(dev, library, "pair_bias_mha_f32"),
+            .p_extract_qk = try buildPipeline(dev, library, "extract_qk_f32"),
+            .p_gvp_pack_s_cat = try buildPipeline(dev, library, "gvp_pack_s_cat_f32"),
+            .p_gvp_gate_vout = try buildPipeline(dev, library, "gvp_gate_vout_f32"),
+            .p_gvp_transpose_v = try buildPipeline(dev, library, "gvp_transpose_v_f32"),
         };
         const dev_name = nsText(send(fn (Id, Sel) callconv(.c) ?Id)(dev, sel("name")));
         self.name_len = @min(dev_name.len, self.name_buf.len);
@@ -327,6 +359,16 @@ pub const Device = struct {
         self.p_add_inplace.deinit();
         self.p_linear_nobias.deinit();
         self.p_silu_gate_dummy.deinit();
+        self.p_gemm_sg.deinit();
+        self.p_swiglu.deinit();
+        self.p_adaln.deinit();
+        self.p_mul_sigmoid_add.deinit();
+        self.p_mul_sigmoid.deinit();
+        self.p_pair_bias_mha.deinit();
+        self.p_extract_qk.deinit();
+        self.p_gvp_pack_s_cat.deinit();
+        self.p_gvp_gate_vout.deinit();
+        self.p_gvp_transpose_v.deinit();
         release(self.library);
         release(self.queue);
         release(self.obj);

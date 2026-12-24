@@ -96,6 +96,11 @@ const elements_upper = [_][]const u8{
     "RG", "CN", "NH", "FL", "MC", "LV", "TS", "OG",
 };
 
+pub fn symbolFromElement(z: u8) []const u8 {
+    if (z >= 1 and z <= elements_upper.len) return elements_upper[z - 1];
+    return "C";
+}
+
 pub fn elementFromSymbol(sym_raw: []const u8) u8 {
     const sym = std.mem.trim(u8, sym_raw, " \t\r\n");
     if (sym.len == 0 or sym[0] == '.' or sym[0] == '?') return 0;

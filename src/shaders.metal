@@ -628,3 +628,345 @@ kernel void gvp_ln_vector_f32(
         base[c * 3 + 2] = z * m;
     }
 }
+
+// ============================================================================
+// Tiled simdgroup_float8x8 FP32 GEMM: Y[M, N] = X[M, K] @ W[N, K]^T (+ B[N])
+// Each threadgroup (128 threads = 4 simdgroups) computes a 32x32 output tile.
+// ============================================================================
+struct GemmParams {
+    uint M;
+    uint N;
+    uint K;
+    uint flags; // bit0=has_bias, bit1=accum, bits2..3=act (0=none, 1=relu, 2=gelu)
+};
+
+kernel void gemm_nt_sg_f32(
+    device const float* X [[buffer(0)]],
+    device const float* W [[buffer(1)]],
+    device const float* B [[buffer(2)]],
+    device float* Y [[buffer(3)]],
+    constant GemmParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    // 2x2 grid of 16x16 simdgroup subtiles covering a 32x32 tile.
+    uint sg_row = (sg_id >> 1) * 16;
+    uint sg_col = (sg_id & 1) * 16;
+    uint row0 = tgid.y * 32 + sg_row;
+    uint col0 = tgid.x * 32 + sg_col;
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    uint bm = tgid.y * 32;
+    uint bn = tgid.x * 32;
+    bool full_tile = (bm + 32 <= p.M) && (bn + 32 <= p.N) && (p.K % 16 == 0);
+    threadgroup float As[32 * 16];
+    threadgroup float Bs[32 * 16];
+    uint tid = sg_id * 32 + lane;
+
+    if (full_tile) {
+        for (uint k0 = 0; k0 < p.K; k0 += 16) {
+            // Collaborative load 32x16 tiles of X and W (stored row-major [32, 16]).
+            for (uint idx = tid; idx < 32 * 16; idx += 128) {
+                uint r = idx >> 4;
+                uint c = idx & 15;
+                As[idx] = X[(bm + r) * p.K + k0 + c];
+                Bs[idx] = W[(bn + r) * p.K + k0 + c];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint kk = 0; kk < 16; kk += 8) {
+                simdgroup_float8x8 a0, a1, b0, b1;
+                simdgroup_load(a0, As + (sg_row + 0) * 16 + kk, 16);
+                simdgroup_load(a1, As + (sg_row + 8) * 16 + kk, 16);
+                simdgroup_load(b0, Bs + (sg_col + 0) * 16 + kk, 16, ulong2(0), true);
+                simdgroup_load(b1, Bs + (sg_col + 8) * 16 + kk, 16, ulong2(0), true);
+                simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+                simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+                simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+                simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        // Boundary-safe path using threadgroup staging.
+        for (uint k0 = 0; k0 < p.K; k0 += 16) {
+            for (uint idx = tid; idx < 32 * 16; idx += 128) {
+                uint r = idx >> 4;
+                uint c = idx & 15;
+                As[idx] = (bm + r < p.M && k0 + c < p.K) ? X[(bm + r) * p.K + k0 + c] : 0.0f;
+                Bs[idx] = (bn + r < p.N && k0 + c < p.K) ? W[(bn + r) * p.K + k0 + c] : 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint kk = 0; kk < 16; kk += 8) {
+                simdgroup_float8x8 a0, a1, b0, b1;
+                simdgroup_load(a0, As + (sg_row + 0) * 16 + kk, 16);
+                simdgroup_load(a1, As + (sg_row + 8) * 16 + kk, 16);
+                simdgroup_load(b0, Bs + (sg_col + 0) * 16 + kk, 16, ulong2(0), true);
+                simdgroup_load(b1, Bs + (sg_col + 8) * 16 + kk, 16, ulong2(0), true);
+                simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+                simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+                simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+                simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    threadgroup float Cs[4 * 16 * 16];
+    threadgroup float* ctile = Cs + sg_id * 256;
+    simdgroup_store(acc00, ctile + 0 * 16 + 0, 16);
+    simdgroup_store(acc01, ctile + 0 * 16 + 8, 16);
+    simdgroup_store(acc10, ctile + 8 * 16 + 0, 16);
+    simdgroup_store(acc11, ctile + 8 * 16 + 8, 16);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    bool has_bias = (p.flags & 1u) != 0;
+    bool accum = (p.flags & 2u) != 0;
+    uint act = (p.flags >> 2) & 3u;
+    for (uint idx = lane; idx < 256; idx += 32) {
+        uint lr = idx >> 4;
+        uint lc = idx & 15;
+        uint gr = row0 + lr;
+        uint gc = col0 + lc;
+        if (gr < p.M && gc < p.N) {
+            float v = ctile[idx];
+            if (has_bias) v += B[gc];
+            if (act == 1u) v = v > 0.0f ? v : 0.0f;
+            else if (act == 2u) v = gelu_exact(v);
+            if (accum) Y[gr * p.N + gc] += v;
+            else Y[gr * p.N + gc] = v;
+        }
+    }
+}
+
+// ============================================================================
+// Proteina (AF3-style Flow-Matching Transformer) Kernels
+// ============================================================================
+inline float silu_exact(float x) {
+    return x / (1.0f + exp(-x));
+}
+
+kernel void swiglu_f32(
+    device const float* X [[buffer(0)]],
+    device float* Y [[buffer(1)]],
+    constant uint2& shape [[buffer(2)]], // rows, inner_dim
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x;
+    uint r = gid.y;
+    uint d = shape.y;
+    if (r >= shape.x || c >= d) return;
+    float val = X[r * (2 * d) + c];
+    float gate = X[r * (2 * d) + d + c];
+    Y[r * d + c] = silu_exact(gate) * val;
+}
+
+kernel void adaln_f32(
+    device const float* X [[buffer(0)]],
+    device const float* G_raw [[buffer(1)]],
+    device const float* Beta [[buffer(2)]],
+    device float* Y [[buffer(3)]],
+    constant LNParams& p [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    if (row >= p.rows) return;
+    device const float* xr = X + row * p.cols;
+    device const float* gr = G_raw + row * p.cols;
+    device const float* br = Beta + row * p.cols;
+    device float* yr = Y + row * p.cols;
+    threadgroup float scratch[256];
+    float sum = 0.0f;
+    for (uint i = tid; i < p.cols; i += tg_size) sum += xr[i];
+    scratch[tid] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = tg_size / 2; s > 0; s >>= 1) {
+        if (tid < s) scratch[tid] += scratch[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float mean = scratch[0] / float(p.cols);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float vsum = 0.0f;
+    for (uint i = tid; i < p.cols; i += tg_size) {
+        float d = xr[i] - mean;
+        vsum = fma(d, d, vsum);
+    }
+    scratch[tid] = vsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = tg_size / 2; s > 0; s >>= 1) {
+        if (tid < s) scratch[tid] += scratch[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv_std = rsqrt(scratch[0] / float(p.cols) + p.eps);
+    for (uint i = tid; i < p.cols; i += tg_size) {
+        float g = 1.0f / (1.0f + exp(-gr[i]));
+        yr[i] = (xr[i] - mean) * inv_std * g + br[i];
+    }
+}
+
+kernel void mul_sigmoid_add_f32(
+    device float* res [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device const float* g_raw [[buffer(2)]],
+    constant uint& n [[buffer(3)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i < n) {
+        float g = 1.0f / (1.0f + exp(-g_raw[i]));
+        res[i] += x[i] * g;
+    }
+}
+
+kernel void mul_sigmoid_f32(
+    device float* x [[buffer(0)]],
+    device const float* g_raw [[buffer(1)]],
+    constant uint& n [[buffer(2)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i < n) {
+        float g = 1.0f / (1.0f + exp(-g_raw[i]));
+        x[i] *= g;
+    }
+}
+
+struct PairBiasParams {
+    uint T;
+    uint H;
+    uint hd;
+    float scale;
+};
+
+// QKV layout: [T, 3*H*hd] (chunked into Q, K, V along last dim); G layout: [T, H*hd];
+// bias layout: [T, T, H]; output O: [T, H*hd] = sigmoid(G) * (softmax(Q@K^T*scale + bias) @ V).
+kernel void pair_bias_mha_f32(
+    device const float* QKV [[buffer(0)]],
+    device const float* Q_norm_buf [[buffer(1)]],
+    device const float* K_norm_buf [[buffer(2)]],
+    device const float* G [[buffer(3)]],
+    device const float* bias [[buffer(4)]],
+    device float* O [[buffer(5)]],
+    constant PairBiasParams& p [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint h = gid.x;
+    uint i = gid.y;
+    if (h >= p.H || i >= p.T) return;
+    uint D = p.H * p.hd;
+    device const float* q = Q_norm_buf + i * D + h * p.hd;
+    float max_s = -INFINITY;
+    for (uint j = 0; j < p.T; j++) {
+        device const float* k = K_norm_buf + j * D + h * p.hd;
+        float dot = 0.0f;
+        for (uint d = 0; d < p.hd; d++) dot = fma(q[d], k[d], dot);
+        float s = dot * p.scale + bias[(i * p.T + j) * p.H + h];
+        if (s > max_s) max_s = s;
+    }
+    float denom = 0.0f;
+    float acc[64];
+    for (uint d = 0; d < p.hd; d++) acc[d] = 0.0f;
+    for (uint j = 0; j < p.T; j++) {
+        device const float* k = K_norm_buf + j * D + h * p.hd;
+        float dot = 0.0f;
+        for (uint d = 0; d < p.hd; d++) dot = fma(q[d], k[d], dot);
+        float s = dot * p.scale + bias[(i * p.T + j) * p.H + h];
+        float w = exp(s - max_s);
+        denom += w;
+        device const float* v = QKV + j * (3 * D) + 2 * D + h * p.hd;
+        for (uint d = 0; d < p.hd; d++) acc[d] = fma(w, v[d], acc[d]);
+    }
+    float inv_denom = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    device const float* g = G + i * D + h * p.hd;
+    device float* o = O + i * D + h * p.hd;
+    for (uint d = 0; d < p.hd; d++) {
+        float gate = 1.0f / (1.0f + exp(-g[d]));
+        o[d] = (acc[d] * inv_denom) * gate;
+    }
+}
+
+kernel void extract_qk_f32(
+    device const float* QKV [[buffer(0)]],
+    device float* Q [[buffer(1)]],
+    device float* K [[buffer(2)]],
+    constant uint2& shape [[buffer(3)]], // T, inner_dim
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint t = gid.y;
+    uint D = shape.y;
+    if (t >= shape.x || d >= D) return;
+    Q[t * D + d] = QKV[t * (3 * D) + d];
+    K[t * D + d] = QKV[t * (3 * D) + D + d];
+}
+
+// GVP scalar feature pack: out[n, si+c] = sqrt(vh[n, 0, c]^2 + vh[n, 1, c]^2 + vh[n, 2, c]^2 + eps)
+struct GVPNormPackParams {
+    uint N;
+    uint si;
+    uint hd;
+    float eps;
+};
+
+kernel void gvp_pack_s_cat_f32(
+    device const float* s_in [[buffer(0)]],
+    device const float* vh [[buffer(1)]],
+    device float* s_cat [[buffer(2)]],
+    constant GVPNormPackParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x;
+    uint n = gid.y;
+    if (n >= p.N || c >= p.si + p.hd) return;
+    if (c < p.si) {
+        s_cat[n * (p.si + p.hd) + c] = s_in[n * p.si + c];
+    } else {
+        uint hc = c - p.si;
+        float x = vh[(n * 3 + 0) * p.hd + hc];
+        float y = vh[(n * 3 + 1) * p.hd + hc];
+        float z = vh[(n * 3 + 2) * p.hd + hc];
+        s_cat[n * (p.si + p.hd) + c] = sqrt(x * x + y * y + z * z + p.eps);
+    }
+}
+
+struct GVPVOutParams {
+    uint N;
+    uint vo;
+    uint has_act;
+};
+
+// v_raw: [N, 3, vo], gate: [N, vo] -> v_out: [N, vo, 3]
+kernel void gvp_gate_vout_f32(
+    device const float* v_raw [[buffer(0)]],
+    device const float* gate [[buffer(1)]],
+    device float* v_out [[buffer(2)]],
+    constant GVPVOutParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x;
+    uint n = gid.y;
+    if (n >= p.N || c >= p.vo) return;
+    float sc = p.has_act ? (1.0f / (1.0f + exp(-gate[n * p.vo + c]))) : 1.0f;
+    v_out[(n * p.vo + c) * 3 + 0] = v_raw[(n * 3 + 0) * p.vo + c] * sc;
+    v_out[(n * p.vo + c) * 3 + 1] = v_raw[(n * 3 + 1) * p.vo + c] * sc;
+    v_out[(n * p.vo + c) * 3 + 2] = v_raw[(n * 3 + 2) * p.vo + c] * sc;
+}
+
+// Transpose v_in [N, vi, 3] -> v_t [N, 3, vi]
+kernel void gvp_transpose_v_f32(
+    device const float* v_in [[buffer(0)]],
+    device float* v_t [[buffer(1)]],
+    constant uint2& shape [[buffer(2)]], // N, vi
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x;
+    uint n = gid.y;
+    uint vi = shape.y;
+    if (n >= shape.x || c >= vi) return;
+    v_t[(n * 3 + 0) * vi + c] = v_in[(n * vi + c) * 3 + 0];
+    v_t[(n * 3 + 1) * vi + c] = v_in[(n * vi + c) * 3 + 1];
+    v_t[(n * 3 + 2) * vi + c] = v_in[(n * vi + c) * 3 + 2];
+}
