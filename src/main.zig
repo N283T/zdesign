@@ -43,7 +43,7 @@ const Args = struct {
     pack_sidechains: bool = false,
     temp: f32 = 0.1,
     seed: u64 = 37,
-    use_gpu: bool = false,
+    device: zdesign.gpu.DeviceChoice = .cpu,
     backbone_only: bool = false,
     no_atom_context: bool = false,
     json: bool = false,
@@ -80,7 +80,8 @@ fn usage() void {
         \\  --seed <S>                RNG seed (default: 37)
         \\  --backbone-only           Unconditional scoring (ignore sequence context)
         \\  --no-atom-context         Disable hetero atom context in LigandMPNN
-        \\  --cpu | --gpu             Select CPU (NEON/Accelerate) or Apple Metal GPU backend
+        \\  --device <dev>            auto | cuda | metal | cpu (default: cpu; --gpu = auto)
+        \\  --cpu | --gpu             Alias for --device cpu / --device auto
         \\  --dump-logprobs <path>    Write raw FP32 log_probs [L, V] to binary file
         \\  --json                    Print JSON output
         \\
@@ -213,10 +214,25 @@ fn parseArgs(allocator: std.mem.Allocator, args_slice: []const []const u8) !Args
         } else if (std.mem.eql(u8, flag, "--dump-logprobs") and i + 1 < args_slice.len) {
             i += 1;
             a.dump_logprobs = args_slice[i];
+        } else if (std.mem.eql(u8, flag, "--device") and i + 1 < args_slice.len) {
+            i += 1;
+            const dv = args_slice[i];
+            if (std.mem.eql(u8, dv, "auto")) {
+                a.device = .auto;
+            } else if (std.mem.eql(u8, dv, "cuda")) {
+                a.device = .cuda;
+            } else if (std.mem.eql(u8, dv, "metal")) {
+                a.device = .metal;
+            } else if (std.mem.eql(u8, dv, "cpu")) {
+                a.device = .cpu;
+            } else {
+                std.debug.print("Unknown --device '{s}' (expected auto|cuda|metal|cpu)\n", .{dv});
+                return error.InvalidArgs;
+            }
         } else if (std.mem.eql(u8, flag, "--gpu")) {
-            a.use_gpu = true;
+            a.device = .auto;
         } else if (std.mem.eql(u8, flag, "--cpu")) {
-            a.use_gpu = false;
+            a.device = .cpu;
         } else if (std.mem.eql(u8, flag, "--backbone-only")) {
             a.backbone_only = true;
         } else if (std.mem.eql(u8, flag, "--no-atom-context")) {
@@ -259,15 +275,21 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     };
 
-    var gpu_dev_storage: ?zdesign.metal.Device = null;
+    var gpu_dev_storage: ?zdesign.gpu.Device = null;
     defer if (gpu_dev_storage) |*d| d.deinit();
-    var gpu_dev: ?*const zdesign.metal.Device = null;
-    if (args.use_gpu) {
-        gpu_dev_storage = zdesign.metal.Device.open() catch |err| {
-            std.debug.print("Warning: Metal GPU unavailable ({s}), falling back to CPU\n", .{@errorName(err)});
-            return err;
-        };
-        gpu_dev = &gpu_dev_storage.?;
+    var gpu_dev: ?*const zdesign.gpu.Device = null;
+    if (args.device != .cpu) {
+        if (zdesign.gpu.Device.open(args.device)) |d| {
+            gpu_dev_storage = d;
+            gpu_dev = &gpu_dev_storage.?;
+        } else |err| {
+            if (args.device == .auto) {
+                std.debug.print("Note: GPU unavailable ({s}), falling back to CPU\n", .{@errorName(err)});
+            } else {
+                std.debug.print("Error: requested GPU backend '{s}' unavailable ({s})\n", .{ @tagName(args.device), @errorName(err) });
+                return err;
+            }
+        }
     }
 
     const backend_label: []const u8 = if (gpu_dev) |d| d.name() else "CPU";

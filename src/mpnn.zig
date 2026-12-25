@@ -14,7 +14,7 @@ const Allocator = std.mem.Allocator;
 const safetensors = @import("safetensors.zig");
 const structure = @import("structure.zig");
 const compute = @import("compute.zig");
-const metal = @import("metal.zig");
+const metal = @import("gpu.zig");
 
 const D_DEFAULT = 128;
 const NUM_RBF = 16;
@@ -1371,7 +1371,7 @@ fn scoreGpu(
 
     const b_h_V = try dev.allocBuffer(L * D * 4);
     defer b_h_V.deinit();
-    @memset(b_h_V.slice(f32)[0 .. L * D], 0.0);
+    b_h_V.zero(L * D * 4);
     const b_h_V_enc = try dev.allocBuffer(L * D * 4);
     defer b_h_V_enc.deinit();
     const b_h_E = try dev.allocBuffer(lk * D * 4);
@@ -1649,7 +1649,7 @@ fn scoreGpu(
     // So finish the encoder command buffer once, copy on shared unified memory (zero GPU transfer cost!), then run decoder command buffer!
     try enc.finish();
 
-    @memcpy(b_h_V_enc.slice(f32)[0 .. L * D], b_h_V.slice(f32)[0 .. L * D]);
+    b_h_V_enc.copyFrom(b_h_V, L * D * 4);
 
     const enc2 = try dev.beginCompute();
     for (gw.dec) |l| {
@@ -1703,10 +1703,10 @@ fn scoreGpu(
 
     const logits = try m.allocator.alloc(f32, L * VOCAB);
     errdefer m.allocator.free(logits);
-    @memcpy(logits, b_logits.slice(f32)[0 .. L * VOCAB]);
+    b_logits.readSlice(f32, logits);
     const log_probs = try m.allocator.alloc(f32, L * VOCAB);
     errdefer m.allocator.free(log_probs);
-    @memcpy(log_probs, b_logprobs.slice(f32)[0 .. L * VOCAB]);
+    b_logprobs.readSlice(f32, log_probs);
 
     var nll_sum: f64 = 0.0;
     var valid: usize = 0;

@@ -14,7 +14,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const safetensors = @import("safetensors.zig");
 const compute = @import("compute.zig");
-const metal = @import("metal.zig");
+const metal = @import("gpu.zig");
 
 const D_TOK: usize = 512;
 const D_COND: usize = 128;
@@ -807,6 +807,9 @@ fn forwardStepGpuWithScratch(
         &t_emb,
         sc.b_pair_raw.slice(f32)[0 .. L * L * 319],
     );
+    sc.b_seqs.syncToDevice();
+    sc.b_cond.syncToDevice();
+    sc.b_pair_raw.syncToDevice();
 
     // Pair conditioning scalar vector on CPU (tiny 1x196) & broadcast to pair_ll on GPU.
     var p_cond_1: [D_COND]f32 = undefined;
@@ -830,7 +833,8 @@ fn forwardStepGpuWithScratch(
         try enc1.finish();
     }
 
-    // Apply pair AdaLN + pad registers in unified memory (fast, zero-copy)
+    // Apply pair AdaLN + pad registers
+    sc.b_pair_ll.syncFromDevice();
     const pll = sc.b_pair_ll.slice(f32)[0 .. L * L * D_PAIR];
     layerNormNoAffine(pll, pll, L * L, D_PAIR, LN_EPS);
     var p_gs: [D_PAIR]f32 = undefined;
@@ -844,6 +848,7 @@ fn forwardStepGpuWithScratch(
             for (0..D_PAIR) |c| dst[c] = src[c] * p_gs[c] + p_b[c];
         }
     }
+    sc.b_pair_full.syncToDevice();
 
     // Stage 2: ENTIRE 12-layer Transformer trunk + decoder in ONE single Metal command buffer!
     const enc = try dev.beginCompute();
@@ -957,6 +962,7 @@ fn forwardStepGpuWithScratch(
     encLN(enc, dev, sc.b_seqs, gw.dec_ln_w, gw.dec_ln_b, sc.b_h1, T, D_TOK);
     try enc.finish();
 
+    sc.b_h1.syncFromDevice();
     const dec_in = sc.b_h1.slice(f32)[N_REG * D_TOK .. T * D_TOK];
     const out_flat = try m.allocator.alloc(f32, L * 3);
     defer m.allocator.free(out_flat);
