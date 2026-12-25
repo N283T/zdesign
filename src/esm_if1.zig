@@ -16,7 +16,7 @@ const Allocator = std.mem.Allocator;
 const safetensors = @import("safetensors.zig");
 const structure = @import("structure.zig");
 const compute = @import("compute.zig");
-const metal = @import("metal.zig");
+const metal = @import("gpu.zig");
 
 pub const alphabet_toks = [_][]const u8{
     "<null_0>", "<pad>",  "<eos>", "<unk>",
@@ -1200,6 +1200,8 @@ fn encodeGvpAndEmbeddings(
         }
 
         const msg_s_res = if (use_gvp_gpu) blk: {
+            b_msg_s_in.?.syncToDevice();
+            b_msg_v_in.?.syncToDevice();
             const dev = gpu_dev.?;
             const glg = &m.gpu.?.gvp_layers[li];
             const enc = try dev.beginCompute();
@@ -1207,6 +1209,8 @@ fn encodeGvpAndEmbeddings(
             encGvp(enc, dev, glg.msg[1], b_m_s0.?, b_m_v0.?, b_m_s1.?, b_m_v1.?, b_vt.?, b_vh.?, b_scat.?, b_vraw.?, b_gate.?, active_cnt);
             encGvp(enc, dev, glg.msg[2], b_m_s1.?, b_m_v1.?, b_m_s0.?, b_m_v0.?, b_vt.?, b_vh.?, b_scat.?, b_vraw.?, b_gate.?, active_cnt);
             try enc.finish();
+            b_m_s0.?.syncFromDevice();
+            b_m_v0.?.syncFromDevice();
             break :blk b_m_s0.?.slice(f32)[0 .. active_cnt * GVP_S];
         } else blk: {
             try gvpForward(allocator, gl.msg[0], msg_s_in, msg_v_in, m_s0, m_v0, active_cnt);
@@ -1243,12 +1247,14 @@ fn encodeGvpAndEmbeddings(
         if (use_gvp_gpu) {
             const dev = gpu_dev.?;
             const glg = &m.gpu.?.gvp_layers[li];
-            @memcpy(b_ff_ns.?.slice(f32)[0 .. T * GVP_S], node_s);
-            @memcpy(b_ff_nv.?.slice(f32)[0 .. T * GVP_V * 3], node_v);
+            b_ff_ns.?.writeSlice(f32, node_s);
+            b_ff_nv.?.writeSlice(f32, node_v);
             const enc = try dev.beginCompute();
             encGvp(enc, dev, glg.ff[0], b_ff_ns.?, b_ff_nv.?, b_ff_hs.?, b_ff_hv.?, b_vt.?, b_vh.?, b_scat.?, b_vraw.?, b_gate.?, T);
             encGvp(enc, dev, glg.ff[1], b_ff_hs.?, b_ff_hv.?, b_ff_os.?, b_ff_ov.?, b_vt.?, b_vh.?, b_scat.?, b_vraw.?, b_gate.?, T);
             try enc.finish();
+            b_ff_os.?.syncFromDevice();
+            b_ff_ov.?.syncFromDevice();
             const os = b_ff_os.?.slice(f32)[0 .. T * GVP_S];
             const ov = b_ff_ov.?.slice(f32)[0 .. T * GVP_V * 3];
             for (0..T * GVP_S) |c| node_s[c] += os[c];
@@ -1642,7 +1648,7 @@ fn runTransformerGpu(
     encGemm(enc, dev, b_dec, gw.out_proj_w, null, b_logits, T_dec, VOCAB, D_MODEL, false, 0);
     try enc.finish();
 
-    @memcpy(logits_out, b_logits.slice(f32)[0 .. T_dec * VOCAB]);
+    b_logits.readSlice(f32, logits_out);
 }
 
 pub const ScoreResult = struct {
